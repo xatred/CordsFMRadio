@@ -1,0 +1,26 @@
+name: Build CordsFMRadio.asi
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (x64)
+        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Upload CordsFMRadio.asi artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CordsFMRadio-win64
+          path: |
+            build/Release/CordsFMRadio.asi
+            build/Release/CordsFMRadio.ini
