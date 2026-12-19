@@ -71,8 +71,19 @@ void RadioController::Reload() {
 
 void RadioController::ApplyLiveTrack(const std::string& url, const std::string& title,
                                      const std::string& artist, double offsetSec) {
+    double effectiveOffset = offsetSec;
     {
         std::lock_guard<std::mutex> lock(liveMutex_);
+        // If the API returned 0s for the exact same track we already started,
+        // keep continuous broadcast time instead of restarting from 0:00!
+        if (effectiveOffset < 1.0 && url == lastTrackUrl_ && lastTrackStartMs_ > 0) {
+            double elapsed = static_cast<double>(GetTickCount64() - lastTrackStartMs_) / 1000.0;
+            effectiveOffset = lastTrackStartOffsetSec_ + elapsed;
+        } else {
+            lastTrackUrl_ = url;
+            lastTrackStartMs_ = GetTickCount64();
+            lastTrackStartOffsetSec_ = effectiveOffset;
+        }
         currentStreamUrl_ = url;
     }
     std::string label = config_.stationName;
@@ -86,8 +97,8 @@ void RadioController::ApplyLiveTrack(const std::string& url, const std::string& 
     LogInfo("Playing cords.fm track: " +
             (artist.empty() ? "" : artist + " - ") +
             (title.empty() ? url : title) +
-            " @" + std::to_string(static_cast<int>(offsetSec)) + "s (" + url + ")");
-    audio_.PlayUrl(Utf8ToWide(url), offsetSec);
+            " @" + std::to_string(static_cast<int>(effectiveOffset)) + "s (" + url + ")");
+    audio_.PlayUrl(Utf8ToWide(url), effectiveOffset);
 }
 
 void RadioController::PlayCurrentMode() {
@@ -232,17 +243,19 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 urlSnapshot = configStreamUrl_;
                 curSnapshot = currentStreamUrl_;
             }
-            if (urlSnapshot.empty()) continue;
+            if (urlSnapshot.empty() || curSnapshot.empty()) continue;
 
             CordsLiveTrack live{};
             if (!FetchCordsFmLive(urlSnapshot, live) || live.url.empty()) continue;
             if (live.url != curSnapshot && radioEnabled_.load() && streamModeActive_.load()) {
                 std::lock_guard<std::mutex> lock(liveMutex_);
-                pendingLive_.valid = true;
-                pendingLive_.url = std::move(live.url);
-                pendingLive_.title = std::move(live.title);
-                pendingLive_.artist = std::move(live.artist);
-                pendingLive_.offsetSec = live.offsetSec;
+                if (live.url != currentStreamUrl_) {
+                    pendingLive_.valid = true;
+                    pendingLive_.url = std::move(live.url);
+                    pendingLive_.title = std::move(live.title);
+                    pendingLive_.artist = std::move(live.artist);
+                    pendingLive_.offsetSec = live.offsetSec;
+                }
             }
         }
     });

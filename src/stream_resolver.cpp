@@ -327,6 +327,18 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
         if (liveIndex < 0) liveIndex = 0;
         offsetSec = ExtractJsonNumber(j, "offsetSec", livePos, liveEnd, 0.0);
         if (offsetSec < 0.0) offsetSec = 0.0;
+
+        static bool s_loggedLive = false;
+        if (!s_loggedLive) {
+            s_loggedLive = true;
+            LogInfo("Raw /api/live snippet: " + j.substr(livePos, std::min<size_t>(180, j.size() - livePos)));
+        }
+    } else {
+        static bool s_loggedNoLive = false;
+        if (!s_loggedNoLive) {
+            s_loggedNoLive = true;
+            LogWarn("No \"live\" key in /api/live response (bytes=" + std::to_string(j.size()) + ")");
+        }
     }
 
     size_t itemStart = 0;

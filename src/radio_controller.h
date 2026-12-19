@@ -49,6 +49,9 @@ private:
 
     std::mutex liveMutex_;
     std::string currentStreamUrl_;
+    std::string lastTrackUrl_;
+    unsigned long long lastTrackStartMs_ = 0;
+    double lastTrackStartOffsetSec_ = 0.0;
     std::string configStreamUrl_;
     PendingLiveUpdate pendingLive_;
 };
