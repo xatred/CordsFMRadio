@@ -142,17 +142,46 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         trackEndedPending_.store(true);
     });
 
-    game_.Initialize();
     Reload();
+
+    if (config_.wheelMode) {
+        game_.Initialize(config_.stationName, config_.iconSlot);
+    }
 
     LogInfo("Hotkeys: F7=On/Off | F8=Stream/MP3 | F9=Reload | PgDn/PgUp=Next/Prev | Num+/Num-=Vol");
 
-    if (config_.autoStart) {
+    if (config_.autoStart && !config_.wheelMode) {
         radioEnabled_ = true;
         PlayCurrentMode();
     }
 
+    ULONGLONG lastInjectAttemptMs = 0;
+    bool wheelWasSelected = false;
+
     while (!stopFlag.load()) {
+        if (config_.wheelMode && !game_.IsAvailable()) {
+            ULONGLONG now = GetTickCount64();
+            if (now - lastInjectAttemptMs >= 2000) {
+                lastInjectAttemptMs = now;
+                game_.TryInjectWheel();
+            }
+        }
+
+        if (config_.wheelMode && game_.IsAvailable()) {
+            bool selected = game_.IsCordsFmSelected();
+            if (selected && !wheelWasSelected) {
+                wheelWasSelected = true;
+                radioEnabled_ = true;
+                LogInfo("Wheel tuned to " + config_.stationName + " -> starting playback.");
+                PlayCurrentMode();
+            } else if (!selected && wheelWasSelected) {
+                wheelWasSelected = false;
+                radioEnabled_ = false;
+                LogInfo("Wheel switched away from " + config_.stationName + " -> stopping playback.");
+                audio_.Stop();
+            }
+        }
+
         if (WasKeyJustPressed(config_.toggleKey)) {
             TogglePower();
         }
@@ -187,14 +216,6 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 if (!stopFlag.load() && radioEnabled_) {
                     PlayCurrentMode();
                 }
-            }
-        }
-
-        if (radioEnabled_ && config_.carOnlyMode && game_.IsAvailable()) {
-            bool inCar = game_.IsPlayerInVehicle();
-            if (audio_.IsMuted() == inCar) {
-                audio_.SetMuted(!inCar);
-                game_.SetVanillaRadioMuted(inCar);
             }
         }
 

@@ -64,6 +64,7 @@ RadioConfig LoadConfig(const std::wstring& modDir) {
     cfg.mode = (mode == "mp3" || mode == "local") ? RadioMode::LocalMp3 : RadioMode::Stream;
 
     cfg.streamUrl = ReadIniStr(iniPath, L"Radio", L"StreamUrl", L"https://cordsfm.pages.dev/");
+    cfg.stationName = ReadIniStr(iniPath, L"Radio", L"StationName", L"cordsFM");
 
     std::wstring rawMusicDir = Utf8ToWide(ReadIniStr(iniPath, L"Radio", L"MusicDir", L"CordsFMRadio\\music"));
     if (IsAbsolutePath(rawMusicDir)) {
@@ -73,9 +74,11 @@ RadioConfig LoadConfig(const std::wstring& modDir) {
     }
 
     cfg.volume = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Radio", L"Volume", 65, iniPath.c_str())), 0, 100);
+    cfg.iconSlot = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Radio", L"IconSlot", 0, iniPath.c_str())), 0, 22);
     cfg.autoStart = GetPrivateProfileIntW(L"Radio", L"AutoStart", 0, iniPath.c_str()) != 0;
     cfg.shuffle = GetPrivateProfileIntW(L"Radio", L"Shuffle", 1, iniPath.c_str()) != 0;
     cfg.autoNext = GetPrivateProfileIntW(L"Radio", L"AutoNext", 1, iniPath.c_str()) != 0;
+    cfg.wheelMode = GetPrivateProfileIntW(L"Radio", L"WheelMode", 1, iniPath.c_str()) != 0;
     cfg.carOnlyMode = GetPrivateProfileIntW(L"Radio", L"CarOnlyMode", 0, iniPath.c_str()) != 0;
 
     cfg.toggleKey     = ReadIniKey(iniPath, L"Hotkeys", L"ToggleKey",     cfg.toggleKey);

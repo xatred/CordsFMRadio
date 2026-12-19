@@ -12,11 +12,14 @@ enum class RadioMode {
 struct RadioConfig {
     RadioMode mode = RadioMode::Stream;
     std::string streamUrl = "https://cordsfm.pages.dev/";
+    std::string stationName = "cordsFM";
     std::wstring musicDir; // resolved absolute path
     int volume = 65;       // 0..100
+    int iconSlot = 0;      // 0 = default donor logo, 1..22 = copy icon from wheel slot N
     bool autoStart = false;
     bool shuffle = true;
     bool autoNext = true;
+    bool wheelMode = true;   // Inject cordsFM as its own station on the GTA 6 radio wheel
     bool carOnlyMode = false;
 
     int toggleKey = 0x76;     // F7
