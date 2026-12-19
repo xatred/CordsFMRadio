@@ -34,6 +34,8 @@ public:
     void SetMuted(bool muted);
     bool IsMuffled() const { return muffled_.load(); }
     void SetMuffled(bool muffled);
+    // Extra attenuation factor 0.0..1.0 (used to fade out as you walk away from the car).
+    void SetFadeMultiplier(float mult);
     void NotifyEnded();
 
 private:
@@ -46,6 +48,7 @@ private:
     std::atomic<bool> playing_{false};
     std::atomic<bool> muted_{false};
     std::atomic<bool> muffled_{false};
+    std::atomic<float> fadeMult_{1.0f};
 };
 
 } // namespace cordsfm

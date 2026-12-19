@@ -196,9 +196,16 @@ struct AudioEngine::Impl {
 
                 if (self->muffleMix > 0.0001f) {
                     const float m = self->muffleMix;
-                    const float gain = 1.0f - 0.65f * m; // drops to 35% volume outside car
+                    const float fade = self->owner->fadeMult_.load(std::memory_order_relaxed);
+                    const float gain = (1.0f - 0.55f * m) * fade;
                     samples[i * 2]     = (inL * (1.0f - m) + self->lpfStateL * m) * gain;
                     samples[i * 2 + 1] = (inR * (1.0f - m) + self->lpfStateR * m) * gain;
+                } else {
+                    const float fade = self->owner->fadeMult_.load(std::memory_order_relaxed);
+                    if (fade < 0.999f) {
+                        samples[i * 2]     *= fade;
+                        samples[i * 2 + 1] *= fade;
+                    }
                 }
             }
         }
@@ -394,6 +401,11 @@ void AudioEngine::SetMuffled(bool muffled) {
     muffled_.store(muffled);
     std::lock_guard<std::mutex> lock(mutex_);
     impl_->ApplyVolume();
+}
+
+void AudioEngine::SetFadeMultiplier(float mult) {
+    float clamped = std::clamp(mult, 0.0f, 1.0f);
+    fadeMult_.store(clamped, std::memory_order_relaxed);
 }
 
 void AudioEngine::NotifyEnded() {

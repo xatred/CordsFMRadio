@@ -331,8 +331,14 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
 
     size_t itemStart = 0;
     size_t itemEnd = std::string::npos;
-    if (!FindQueueObjectRange(j, liveIndex, itemStart, itemEnd)) {
-        // Fallback to first queue entry if live.index is out of bounds.
+    bool queueOk = FindQueueObjectRange(j, liveIndex, itemStart, itemEnd);
+    if (!queueOk) {
+        static bool s_loggedOnce = false;
+        if (!s_loggedOnce) {
+            s_loggedOnce = true;
+            LogWarn("FindQueueObjectRange failed for index=" + std::to_string(liveIndex) +
+                    " | live snippet: " + (livePos != std::string::npos ? j.substr(livePos, 160) : "<no live key>"));
+        }
         if (!FindQueueObjectRange(j, 0, itemStart, itemEnd)) {
             itemStart = 0;
             itemEnd = std::string::npos;

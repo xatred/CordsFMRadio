@@ -3,6 +3,7 @@
 #include "stream_resolver.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <string>
 #include <thread>
 
@@ -211,6 +212,8 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
     ULONGLONG lastInjectAttemptMs = 0;
     bool wheelWasSelected = false;
     bool wasOutsideCar = false;
+    ULONGLONG exitedCarAtMs = 0;
+    ULONGLONG offPendingSinceMs = 0;
 
     // Background /api/live poller: zero impact on game thread or hotkeys.
     std::thread livePoller([this, &stopFlag]() {
@@ -255,7 +258,11 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
 
         if (config_.wheelMode && game_.IsAvailable()) {
             WheelRadioState state = game_.GetWheelRadioState();
+            ULONGLONG now = GetTickCount64();
+
             if (state == WheelRadioState::CordsFmActive) {
+                offPendingSinceMs = 0;
+                audio_.SetFadeMultiplier(1.0f);
                 if (!wheelWasSelected) {
                     wheelWasSelected = true;
                     wasOutsideCar = false;
@@ -266,22 +273,39 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 } else if (wasOutsideCar) {
                     wasOutsideCar = false;
                     audio_.SetMuffled(false);
-                    LogInfo("Back inside car -> clear in-car audio.");
+                    LogInfo("Back inside car -> clear in-car audio (continuous).");
                 }
             } else if (state == WheelRadioState::ExitedCar && wheelWasSelected && config_.muffleWhenOutside) {
+                offPendingSinceMs = 0;
                 if (!wasOutsideCar) {
                     wasOutsideCar = true;
+                    exitedCarAtMs = now;
                     audio_.SetMuffled(true);
-                    LogInfo("Exited car -> muffled closed-door audio.");
+                    LogInfo("Exited car -> muffled closed-door audio (fades over 15s).");
                 }
+                // Fade out smoothly over 3s..15s outside car (like walking away).
+                double secsOut = static_cast<double>(now - exitedCarAtMs) / 1000.0;
+                float fade = 1.0f;
+                if (secsOut > 3.0) {
+                    fade = static_cast<float>(std::max(0.0, 1.0 - (secsOut - 3.0) / 12.0));
+                }
+                audio_.SetFadeMultiplier(fade);
             } else if (wheelWasSelected) {
-                wheelWasSelected = false;
-                wasOutsideCar = false;
-                radioEnabled_.store(false);
-                audio_.SetMuffled(false);
-                LogInfo("Wheel switched away / Radio OFF -> stopping playback.");
-                audio_.Stop();
-                game_.SetStationDisplayName(config_.stationName);
+                // 400ms debounce so GTA 6's 1-frame (cur=cordsFM, radioOn=0) glitch
+                // when re-entering a car never restarts the track!
+                if (offPendingSinceMs == 0) {
+                    offPendingSinceMs = now;
+                } else if (now - offPendingSinceMs >= 400) {
+                    offPendingSinceMs = 0;
+                    wheelWasSelected = false;
+                    wasOutsideCar = false;
+                    radioEnabled_.store(false);
+                    audio_.SetMuffled(false);
+                    audio_.SetFadeMultiplier(1.0f);
+                    LogInfo("Wheel switched away / Radio OFF -> stopping playback.");
+                    audio_.Stop();
+                    game_.SetStationDisplayName(config_.stationName);
+                }
             }
         }
 
