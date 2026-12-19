@@ -143,7 +143,9 @@ struct HttpByteStream {
                 cv.notify_all();
             }
         } else {
-            LogError("Failed to open HTTP stream: " + WideToUtf8(url));
+            DWORD err = GetLastError();
+            LogError("Failed to open HTTP stream: " + WideToUtf8(url) +
+                     " (WinHTTP GetLastError=" + std::to_string(err) + ")");
         }
 
         if (hRequest) WinHttpCloseHandle(hRequest);

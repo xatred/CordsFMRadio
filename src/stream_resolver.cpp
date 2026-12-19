@@ -117,6 +117,12 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(hRequest, nullptr)) {
 
+        DWORD statusCode = 0;
+        DWORD scSize = sizeof(statusCode);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
+        LogInfo("HTTP " + std::to_string(statusCode) + " from " + url);
+
         wchar_t ctBuf[256]{};
         DWORD ctSize = sizeof(ctBuf);
         if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE,
@@ -144,6 +150,9 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
             }
             res.ok = true;
         }
+    } else {
+        DWORD err = GetLastError();
+        LogError("WinHTTP request failed for " + url + " (GetLastError=" + std::to_string(err) + ").");
     }
 
     WinHttpCloseHandle(hRequest);

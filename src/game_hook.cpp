@@ -149,6 +149,7 @@ DictLookupFn g_origDictLookup = nullptr;
 uint8_t* g_textMem = nullptr;
 std::atomic<void*> g_templateTextObj{nullptr};
 std::atomic<void*> g_fakeTextObj{nullptr};
+std::atomic<bool> g_buildingText{false};
 uint32_t g_cordsLabelHash = 0;
 std::string g_cordsDisplayName = "cordsFM";
 int g_textKind = 0; // 1 = UTF-8, 2 = UTF-16
@@ -163,17 +164,32 @@ int DetectTextKind(uint64_t strPtr) {
     return 0;
 }
 
-void BuildFakeTextObject() {
-    if (g_fakeTextObj.load() || !g_textMem) return;
-    void* tpl = g_templateTextObj.load();
-    if (!tpl) return;
+bool IsValidTextObject(void* candidate, uint64_t outObj[2], int& outKind) {
+    if (!candidate) return false;
+    if (!SafeRead(reinterpret_cast<uintptr_t>(candidate), outObj, sizeof(uint64_t) * 2)) return false;
+    if (g_gameBase) {
+        uintptr_t base = reinterpret_cast<uintptr_t>(g_gameBase);
+        if (outObj[0] < base || outObj[0] >= base + 0x10000000ull) return false;
+    }
+    int kind = DetectTextKind(outObj[1]);
+    if (!kind) return false;
+    outKind = kind;
+    return true;
+}
 
+void BuildFakeTextObject(void* candidate = nullptr) {
+    if (g_fakeTextObj.load(std::memory_order_acquire) || !g_textMem) return;
+    if (g_buildingText.exchange(true)) return;
+
+    void* tpl = candidate ? candidate : g_templateTextObj.load(std::memory_order_acquire);
     uint64_t obj[2]{};
-    if (!SafeRead(reinterpret_cast<uintptr_t>(tpl), obj, sizeof(obj))) return;
-    int kind = DetectTextKind(obj[1]);
-    if (!kind) return;
-    g_textKind = kind;
+    int kind = 0;
+    if (!IsValidTextObject(tpl, obj, kind)) {
+        g_buildingText.store(false);
+        return;
+    }
 
+    g_textKind = kind;
     uint8_t* strBuf = g_textMem + 0x400;
     std::memset(strBuf, 0, 0x400);
     if (g_textKind == 1) {
@@ -189,7 +205,8 @@ void BuildFakeTextObject() {
     std::memcpy(g_textMem, fake, sizeof(fake));
     g_fakeTextObj.store(g_textMem, std::memory_order_release);
     LogInfo("Wheel text hook ready: label=" + std::to_string(g_cordsLabelHash) +
-            " name=\"" + g_cordsDisplayName + "\"");
+            " name=\"" + g_cordsDisplayName + "\" kind=" + std::to_string(g_textKind));
+    g_buildingText.store(false);
 }
 
 void* __fastcall DictLookupDetour(uint32_t dict, uint32_t hash) {
@@ -202,9 +219,15 @@ void* __fastcall DictLookupDetour(uint32_t dict, uint32_t hash) {
     }
 
     void* r = g_origDictLookup ? g_origDictLookup(dict, hash) : nullptr;
-    if (r && hash == kTemplateLabel && !g_templateTextObj.load(std::memory_order_relaxed)) {
-        g_templateTextObj.store(r, std::memory_order_release);
-        BuildFakeTextObject();
+    if (r && !g_fakeTextObj.load(std::memory_order_relaxed)) {
+        if (hash == kTemplateLabel || !g_templateTextObj.load(std::memory_order_relaxed)) {
+            uint64_t tmp[2]{};
+            int kind = 0;
+            if (IsValidTextObject(r, tmp, kind)) {
+                g_templateTextObj.store(r, std::memory_order_release);
+                BuildFakeTextObject(r);
+            }
+        }
     }
     return r;
 }
