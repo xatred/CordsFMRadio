@@ -337,7 +337,9 @@ bool AudioEngine::PlayUrl(const std::wstring& urlOrPath, double startOffsetSec) 
 
     impl_->fileSoundInit = true;
     if (startOffsetSec > 0.5) {
-        ma_sound_seek_to_second(&impl_->fileSound, static_cast<float>(startOffsetSec));
+        ma_uint32 sr = ma_engine_get_sample_rate(&impl_->engine);
+        ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * (sr > 0 ? sr : 48000));
+        ma_sound_seek_to_pcm_frame(&impl_->fileSound, targetFrame);
     }
     ma_sound_set_end_callback(&impl_->fileSound, Impl::FileEndCallback, impl_.get());
     impl_->ApplyVolume();
