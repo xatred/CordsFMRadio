@@ -68,7 +68,8 @@ void RadioController::Reload() {
             ", StreamUrl=" + config_.streamUrl);
 }
 
-void RadioController::ApplyLiveTrack(const std::string& url, const std::string& title, const std::string& artist) {
+void RadioController::ApplyLiveTrack(const std::string& url, const std::string& title,
+                                     const std::string& artist, double offsetSec) {
     {
         std::lock_guard<std::mutex> lock(liveMutex_);
         currentStreamUrl_ = url;
@@ -83,15 +84,16 @@ void RadioController::ApplyLiveTrack(const std::string& url, const std::string& 
     game_.SetStationDisplayName(label);
     LogInfo("Playing cords.fm track: " +
             (artist.empty() ? "" : artist + " - ") +
-            (title.empty() ? url : title) + " (" + url + ")");
-    audio_.PlayUrl(Utf8ToWide(url));
+            (title.empty() ? url : title) +
+            " @" + std::to_string(static_cast<int>(offsetSec)) + "s (" + url + ")");
+    audio_.PlayUrl(Utf8ToWide(url), offsetSec);
 }
 
 void RadioController::PlayCurrentMode() {
     if (config_.mode == RadioMode::Stream) {
         CordsLiveTrack live{};
         if (FetchCordsFmLive(config_.streamUrl, live)) {
-            ApplyLiveTrack(live.url, live.title, live.artist);
+            ApplyLiveTrack(live.url, live.title, live.artist, live.offsetSec);
             return;
         }
 
@@ -208,6 +210,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
 
     ULONGLONG lastInjectAttemptMs = 0;
     bool wheelWasSelected = false;
+    bool wasOutsideCar = false;
 
     // Background /api/live poller: zero impact on game thread or hotkeys.
     std::thread livePoller([this, &stopFlag]() {
@@ -236,6 +239,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 pendingLive_.url = std::move(live.url);
                 pendingLive_.title = std::move(live.title);
                 pendingLive_.artist = std::move(live.artist);
+                pendingLive_.offsetSec = live.offsetSec;
             }
         }
     });
@@ -250,16 +254,32 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         }
 
         if (config_.wheelMode && game_.IsAvailable()) {
-            bool selected = game_.IsCordsFmSelected();
-            if (selected && !wheelWasSelected) {
-                wheelWasSelected = true;
-                radioEnabled_.store(true);
-                LogInfo("Wheel tuned to " + config_.stationName + " -> starting playback.");
-                PlayCurrentMode();
-            } else if (!selected && wheelWasSelected) {
+            WheelRadioState state = game_.GetWheelRadioState();
+            if (state == WheelRadioState::CordsFmActive) {
+                if (!wheelWasSelected) {
+                    wheelWasSelected = true;
+                    wasOutsideCar = false;
+                    radioEnabled_.store(true);
+                    audio_.SetMuffled(false);
+                    LogInfo("Wheel tuned to " + config_.stationName + " -> starting playback.");
+                    PlayCurrentMode();
+                } else if (wasOutsideCar) {
+                    wasOutsideCar = false;
+                    audio_.SetMuffled(false);
+                    LogInfo("Back inside car -> clear in-car audio.");
+                }
+            } else if (state == WheelRadioState::ExitedCar && wheelWasSelected && config_.muffleWhenOutside) {
+                if (!wasOutsideCar) {
+                    wasOutsideCar = true;
+                    audio_.SetMuffled(true);
+                    LogInfo("Exited car -> muffled closed-door audio.");
+                }
+            } else if (wheelWasSelected) {
                 wheelWasSelected = false;
+                wasOutsideCar = false;
                 radioEnabled_.store(false);
-                LogInfo("Wheel switched away from " + config_.stationName + " -> stopping playback.");
+                audio_.SetMuffled(false);
+                LogInfo("Wheel switched away / Radio OFF -> stopping playback.");
                 audio_.Stop();
                 game_.SetStationDisplayName(config_.stationName);
             }
@@ -276,7 +296,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         }
         if (update.valid && radioEnabled_.load() && streamModeActive_.load()) {
             LogInfo("Live track changed on site -> switching in game.");
-            ApplyLiveTrack(update.url, update.title, update.artist);
+            ApplyLiveTrack(update.url, update.title, update.artist, update.offsetSec);
         }
 
         if (WasKeyJustPressed(config_.toggleKey)) {

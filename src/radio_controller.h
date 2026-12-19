@@ -16,6 +16,7 @@ struct PendingLiveUpdate {
     std::string url;
     std::string title;
     std::string artist;
+    double offsetSec = 0.0;
 };
 
 class RadioController {
@@ -29,7 +30,7 @@ private:
     void TogglePower();
     void SwitchMode();
     void PlayCurrentMode();
-    void ApplyLiveTrack(const std::string& url, const std::string& title, const std::string& artist);
+    void ApplyLiveTrack(const std::string& url, const std::string& title, const std::string& artist, double offsetSec);
     void NextTrack();
     void PrevTrack();
     void AdjustVolume(int delta);

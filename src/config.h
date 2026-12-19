@@ -20,6 +20,7 @@ struct RadioConfig {
     bool shuffle = true;
     bool autoNext = true;
     bool wheelMode = true;   // Inject cordsFM as its own station on the GTA 6 radio wheel
+    bool muffleWhenOutside = true; // Keep playing muffled (~600Hz low-pass) when exiting car
     bool carOnlyMode = false;
 
     int toggleKey = 0x76;     // F7

@@ -23,7 +23,7 @@ public:
     void Shutdown();
 
     void SetOnTrackEnded(EndCallback cb);
-    bool PlayUrl(const std::wstring& urlOrPath);
+    bool PlayUrl(const std::wstring& urlOrPath, double startOffsetSec = 0.0);
     void Stop();
     void Pause();
     void Resume();
@@ -32,6 +32,8 @@ public:
     bool IsPlaying() const { return playing_.load(); }
     bool IsMuted() const { return muted_.load(); }
     void SetMuted(bool muted);
+    bool IsMuffled() const { return muffled_.load(); }
+    void SetMuffled(bool muffled);
     void NotifyEnded();
 
 private:
@@ -43,6 +45,7 @@ private:
     std::atomic<int> volume_{65};
     std::atomic<bool> playing_{false};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> muffled_{false};
 };
 
 } // namespace cordsfm

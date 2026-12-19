@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -170,20 +171,76 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 512 * 1024) {
     return res;
 }
 
-std::string ExtractJsonString(const std::string& json, const char* key, size_t startPos = 0) {
+std::string ExtractJsonString(const std::string& json, const char* key, size_t startPos = 0, size_t endPos = std::string::npos) {
     std::string needle = std::string("\"") + key + "\"";
     auto k = json.find(needle, startPos);
-    if (k == std::string::npos) return {};
+    if (k == std::string::npos || (endPos != std::string::npos && k >= endPos)) return {};
     auto colon = json.find(':', k + needle.size());
-    if (colon == std::string::npos) return {};
+    if (colon == std::string::npos || (endPos != std::string::npos && colon >= endPos)) return {};
     auto q1 = json.find('"', colon + 1);
-    if (q1 == std::string::npos) return {};
-    // Ensure it's not "null" before the quote
+    if (q1 == std::string::npos || (endPos != std::string::npos && q1 >= endPos)) return {};
     std::string between = json.substr(colon + 1, q1 - (colon + 1));
     if (between.find("null") != std::string::npos || between.find(',') != std::string::npos) return {};
     auto q2 = json.find('"', q1 + 1);
-    if (q2 == std::string::npos) return {};
+    if (q2 == std::string::npos || (endPos != std::string::npos && q2 >= endPos)) return {};
     return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+double ExtractJsonNumber(const std::string& json, const char* key, size_t startPos = 0, size_t endPos = std::string::npos, double fallback = 0.0) {
+    std::string needle = std::string("\"") + key + "\"";
+    auto k = json.find(needle, startPos);
+    if (k == std::string::npos || (endPos != std::string::npos && k >= endPos)) return fallback;
+    auto colon = json.find(':', k + needle.size());
+    if (colon == std::string::npos || (endPos != std::string::npos && colon >= endPos)) return fallback;
+    size_t p = colon + 1;
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    if (p >= json.size()) return fallback;
+    char* endPtr = nullptr;
+    double val = std::strtod(json.c_str() + p, &endPtr);
+    if (endPtr == json.c_str() + p) return fallback;
+    return val;
+}
+
+// Finds the Nth top-level {...} object inside the "queue":[ ... ] array.
+bool FindQueueObjectRange(const std::string& json, int targetIndex, size_t& outStart, size_t& outEnd) {
+    size_t qKey = json.find("\"queue\"");
+    if (qKey == std::string::npos) return false;
+    size_t arrStart = json.find('[', qKey);
+    if (arrStart == std::string::npos) return false;
+
+    int depth = 0;
+    int objIndex = -1;
+    size_t objStart = std::string::npos;
+    bool inString = false;
+    bool escape = false;
+
+    for (size_t i = arrStart + 1; i < json.size(); ++i) {
+        char ch = json[i];
+        if (inString) {
+            if (escape) { escape = false; continue; }
+            if (ch == '\\') { escape = true; continue; }
+            if (ch == '"') inString = false;
+            continue;
+        }
+        if (ch == '"') { inString = true; continue; }
+        if (ch == '{') {
+            if (depth == 0) {
+                ++objIndex;
+                objStart = i;
+            }
+            ++depth;
+        } else if (ch == '}') {
+            --depth;
+            if (depth == 0 && objIndex == targetIndex && objStart != std::string::npos) {
+                outStart = objStart;
+                outEnd = i + 1;
+                return true;
+            }
+        } else if (ch == ']' && depth == 0) {
+            break;
+        }
+    }
+    return false;
 }
 
 std::string ExtractFromPlaylist(const std::string& baseUrl, const std::string& body) {
@@ -260,24 +317,43 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
         }
     }
 
-    // Prefer live.audioUrl if present, else first entry in queue.
-    size_t searchPos = j.find("\"live\"");
-    if (searchPos == std::string::npos) searchPos = j.find("\"queue\"");
-    if (searchPos == std::string::npos) searchPos = 0;
-
-    std::string audioUrl = ExtractJsonString(j, "audioUrl", searchPos);
-    if (audioUrl.empty()) {
-        audioUrl = ExtractJsonString(j, "audioUrl", 0);
+    // Parse live: { index, offsetSec, startedAtMs, endsAtMs }
+    int liveIndex = 0;
+    double offsetSec = 0.0;
+    size_t livePos = j.find("\"live\"");
+    if (livePos != std::string::npos) {
+        size_t liveEnd = j.find('}', livePos);
+        liveIndex = static_cast<int>(ExtractJsonNumber(j, "index", livePos, liveEnd, 0.0));
+        if (liveIndex < 0) liveIndex = 0;
+        offsetSec = ExtractJsonNumber(j, "offsetSec", livePos, liveEnd, 0.0);
+        if (offsetSec < 0.0) offsetSec = 0.0;
     }
+
+    size_t itemStart = 0;
+    size_t itemEnd = std::string::npos;
+    if (!FindQueueObjectRange(j, liveIndex, itemStart, itemEnd)) {
+        // Fallback to first queue entry if live.index is out of bounds.
+        if (!FindQueueObjectRange(j, 0, itemStart, itemEnd)) {
+            itemStart = 0;
+            itemEnd = std::string::npos;
+        }
+        liveIndex = 0;
+        offsetSec = 0.0;
+    }
+
+    std::string audioUrl = ExtractJsonString(j, "audioUrl", itemStart, itemEnd);
     if (audioUrl.empty()) {
-        LogWarn("cords.fm /api/live JSON contained no audioUrl.");
+        LogWarn("cords.fm /api/live JSON contained no audioUrl for queue[" + std::to_string(liveIndex) + "].");
         return false;
     }
 
     outTrack.url = MakeAbsoluteUrl(apiUrl, audioUrl);
-    outTrack.title = ExtractJsonString(j, "title", searchPos);
-    outTrack.artist = ExtractJsonString(j, "artist", searchPos);
-    LogInfo("cords.fm live track: " +
+    outTrack.title = ExtractJsonString(j, "title", itemStart, itemEnd);
+    outTrack.artist = ExtractJsonString(j, "artist", itemStart, itemEnd);
+    outTrack.index = liveIndex;
+    outTrack.offsetSec = offsetSec;
+    LogInfo("cords.fm live [" + std::to_string(liveIndex) + " @" +
+            std::to_string(static_cast<int>(offsetSec)) + "s]: " +
             (outTrack.artist.empty() ? "" : outTrack.artist + " - ") +
             (outTrack.title.empty() ? outTrack.url : outTrack.title));
     return true;

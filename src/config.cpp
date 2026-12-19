@@ -79,6 +79,7 @@ RadioConfig LoadConfig(const std::wstring& modDir) {
     cfg.shuffle = GetPrivateProfileIntW(L"Radio", L"Shuffle", 1, iniPath.c_str()) != 0;
     cfg.autoNext = GetPrivateProfileIntW(L"Radio", L"AutoNext", 1, iniPath.c_str()) != 0;
     cfg.wheelMode = GetPrivateProfileIntW(L"Radio", L"WheelMode", 1, iniPath.c_str()) != 0;
+    cfg.muffleWhenOutside = GetPrivateProfileIntW(L"Radio", L"MuffleWhenOutside", 1, iniPath.c_str()) != 0;
     cfg.carOnlyMode = GetPrivateProfileIntW(L"Radio", L"CarOnlyMode", 0, iniPath.c_str()) != 0;
 
     cfg.toggleKey     = ReadIniKey(iniPath, L"Hotkeys", L"ToggleKey",     cfg.toggleKey);

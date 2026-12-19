@@ -33,8 +33,9 @@ constexpr uint32_t O_TAB_CNT = 0x010;
 constexpr uint32_t O_LIST    = 0x040;
 constexpr uint32_t O_COUNT   = 0x840;
 constexpr uint32_t O_WHEEL   = 0x964;
-constexpr uint32_t O_CHANGE  = 0x978;
-constexpr uint32_t O_CUR     = 0xF60;
+constexpr uint32_t O_CHANGE   = 0x978;
+constexpr uint32_t O_CUR      = 0xF60;
+constexpr uint32_t O_RADIO_ON = 0x1000; // PS5 +0x1008 shifted by -8 on PC 1.0.2.1
 
 constexpr uint32_t ST_SIZE   = 0x668;
 constexpr uint32_t ST_ASSET  = 0x360;
@@ -82,6 +83,7 @@ bool SafeWrite(uintptr_t addr, const void* in, size_t n) {
 
 uint64_t ReadU64(uintptr_t addr) { uint64_t v = 0; SafeRead(addr, &v, 8); return v; }
 uint32_t ReadU32(uintptr_t addr) { uint32_t v = 0; SafeRead(addr, &v, 4); return v; }
+uint8_t  ReadU8(uintptr_t addr)  { uint8_t  v = 0; SafeRead(addr, &v, 1); return v; }
 
 bool MatchAnchor(const uint8_t* p) {
     for (size_t i = 0; i < sizeof(kAnchorBytes); ++i) {
@@ -519,10 +521,34 @@ bool GameStateAdapter::TryInjectWheel() {
     return true;
 }
 
-bool GameStateAdapter::IsCordsFmSelected() const {
-    if (!wheelInjected_ || !g_radioObj || !g_cloneBuilt) return false;
+WheelRadioState GameStateAdapter::GetWheelRadioState() const {
+    if (!wheelInjected_ || !g_radioObj || !g_cloneBuilt) {
+        return WheelRadioState::OffOrOtherStation;
+    }
+
     uintptr_t cur = static_cast<uintptr_t>(ReadU64(g_radioObj + O_CUR));
-    return cur == reinterpret_cast<uintptr_t>(g_clone);
+    uint8_t radioOn = ReadU8(g_radioObj + O_RADIO_ON);
+
+    static uintptr_t s_lastCur = 0;
+    static int s_lastOn = -1;
+    if (cur != s_lastCur || static_cast<int>(radioOn) != s_lastOn) {
+        s_lastCur = cur;
+        s_lastOn = radioOn;
+        LogInfo("Wheel state: cur=" + std::string(cur == reinterpret_cast<uintptr_t>(g_clone) ? "cordsFM" : (cur == 0 ? "none(0)" : "other")) +
+                ", radioOn(0x1000)=" + std::to_string(radioOn));
+    }
+
+    if (cur == 0) {
+        return WheelRadioState::ExitedCar;
+    }
+    if (cur == reinterpret_cast<uintptr_t>(g_clone)) {
+        return (radioOn != 0) ? WheelRadioState::CordsFmActive : WheelRadioState::OffOrOtherStation;
+    }
+    return WheelRadioState::OffOrOtherStation;
+}
+
+bool GameStateAdapter::IsCordsFmSelected() const {
+    return GetWheelRadioState() == WheelRadioState::CordsFmActive;
 }
 
 void GameStateAdapter::SetStationDisplayName(const std::string& displayName) {
