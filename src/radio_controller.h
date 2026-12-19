@@ -6,9 +6,17 @@
 #include "playlist.h"
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace cordsfm {
+
+struct PendingLiveUpdate {
+    bool valid = false;
+    std::string url;
+    std::string title;
+    std::string artist;
+};
 
 class RadioController {
 public:
@@ -21,6 +29,7 @@ private:
     void TogglePower();
     void SwitchMode();
     void PlayCurrentMode();
+    void ApplyLiveTrack(const std::string& url, const std::string& title, const std::string& artist);
     void NextTrack();
     void PrevTrack();
     void AdjustVolume(int delta);
@@ -32,9 +41,15 @@ private:
     Playlist playlist_;
     GameStateAdapter game_;
 
-    bool radioEnabled_ = false;
+    std::atomic<bool> radioEnabled_{false};
+    std::atomic<bool> streamModeActive_{true};
     bool prevKeyState_[256]{};
     std::atomic<bool> trackEndedPending_{false};
+
+    std::mutex liveMutex_;
+    std::string currentStreamUrl_;
+    std::string configStreamUrl_;
+    PendingLiveUpdate pendingLive_;
 };
 
 } // namespace cordsfm

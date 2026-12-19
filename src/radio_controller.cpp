@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <string>
+#include <thread>
 
 namespace cordsfm {
 
@@ -48,6 +49,11 @@ bool RadioController::WasKeyJustPressed(int vk) {
 
 void RadioController::Reload() {
     config_ = LoadConfig(modDir_);
+    streamModeActive_.store(config_.mode == RadioMode::Stream);
+    {
+        std::lock_guard<std::mutex> lock(liveMutex_);
+        configStreamUrl_ = config_.streamUrl;
+    }
     audio_.SetVolume(config_.volume);
     playlist_.ScanDirectory(config_.musicDir, config_.shuffle);
 
@@ -62,22 +68,39 @@ void RadioController::Reload() {
             ", StreamUrl=" + config_.streamUrl);
 }
 
+void RadioController::ApplyLiveTrack(const std::string& url, const std::string& title, const std::string& artist) {
+    {
+        std::lock_guard<std::mutex> lock(liveMutex_);
+        currentStreamUrl_ = url;
+    }
+    std::string label = config_.stationName;
+    if (!title.empty()) {
+        label += "~n~" + title;
+    }
+    if (!artist.empty()) {
+        label += "~n~" + artist;
+    }
+    game_.SetStationDisplayName(label);
+    LogInfo("Playing cords.fm track: " +
+            (artist.empty() ? "" : artist + " - ") +
+            (title.empty() ? url : title) + " (" + url + ")");
+    audio_.PlayUrl(Utf8ToWide(url));
+}
+
 void RadioController::PlayCurrentMode() {
     if (config_.mode == RadioMode::Stream) {
         CordsLiveTrack live{};
         if (FetchCordsFmLive(config_.streamUrl, live)) {
-            std::string label = config_.stationName;
-            if (!live.title.empty()) {
-                label += " - " + live.title;
-            }
-            game_.SetStationDisplayName(label);
-            LogInfo("Playing cords.fm track: " + live.url);
-            audio_.PlayUrl(Utf8ToWide(live.url));
+            ApplyLiveTrack(live.url, live.title, live.artist);
             return;
         }
 
         std::string resolved = ResolveStreamUrl(config_.streamUrl);
         if (!resolved.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(liveMutex_);
+                currentStreamUrl_ = resolved;
+            }
             game_.SetStationDisplayName(config_.stationName);
             LogInfo("Playing stream: " + resolved);
             audio_.PlayUrl(Utf8ToWide(resolved));
@@ -88,7 +111,7 @@ void RadioController::PlayCurrentMode() {
             LogWarn("Stream unreachable; falling back to local tracks in music folder.");
             std::wstring track = playlist_.Current();
             std::string name = BasenameUtf8(track);
-            game_.SetStationDisplayName(config_.stationName + " - " + name);
+            game_.SetStationDisplayName(config_.stationName + "~n~" + name);
             audio_.PlayUrl(track);
             return;
         }
@@ -103,7 +126,7 @@ void RadioController::PlayCurrentMode() {
         }
         std::wstring track = playlist_.Current();
         std::string name = BasenameUtf8(track);
-        game_.SetStationDisplayName(config_.stationName + " - " + name);
+        game_.SetStationDisplayName(config_.stationName + "~n~" + name);
         LogInfo("Playing local track [" + std::to_string(playlist_.CurrentIndex() + 1) +
                 "/" + std::to_string(playlist_.Size()) + "]: " + name);
         audio_.PlayUrl(track);
@@ -111,8 +134,9 @@ void RadioController::PlayCurrentMode() {
 }
 
 void RadioController::TogglePower() {
-    radioEnabled_ = !radioEnabled_;
-    if (radioEnabled_) {
+    bool next = !radioEnabled_.load();
+    radioEnabled_.store(next);
+    if (next) {
         LogInfo("CordsFM Radio: ON");
         PlayCurrentMode();
         game_.SetVanillaRadioMuted(true);
@@ -125,9 +149,10 @@ void RadioController::TogglePower() {
 
 void RadioController::SwitchMode() {
     config_.mode = (config_.mode == RadioMode::Stream) ? RadioMode::LocalMp3 : RadioMode::Stream;
+    streamModeActive_.store(config_.mode == RadioMode::Stream);
     LogInfo(std::string("Switched mode -> ") +
             (config_.mode == RadioMode::Stream ? "CordsFM Stream" : "Local MP3"));
-    if (radioEnabled_) {
+    if (radioEnabled_.load()) {
         PlayCurrentMode();
     }
 }
@@ -184,6 +209,37 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
     ULONGLONG lastInjectAttemptMs = 0;
     bool wheelWasSelected = false;
 
+    // Background /api/live poller: zero impact on game thread or hotkeys.
+    std::thread livePoller([this, &stopFlag]() {
+        while (!stopFlag.load()) {
+            // Sleep ~5s in small slices so exit is instantaneous.
+            for (int i = 0; i < 25 && !stopFlag.load(); ++i) {
+                Sleep(200);
+            }
+            if (stopFlag.load()) break;
+            if (!radioEnabled_.load() || !streamModeActive_.load()) continue;
+
+            std::string urlSnapshot;
+            std::string curSnapshot;
+            {
+                std::lock_guard<std::mutex> lock(liveMutex_);
+                urlSnapshot = configStreamUrl_;
+                curSnapshot = currentStreamUrl_;
+            }
+            if (urlSnapshot.empty()) continue;
+
+            CordsLiveTrack live{};
+            if (!FetchCordsFmLive(urlSnapshot, live) || live.url.empty()) continue;
+            if (live.url != curSnapshot && radioEnabled_.load() && streamModeActive_.load()) {
+                std::lock_guard<std::mutex> lock(liveMutex_);
+                pendingLive_.valid = true;
+                pendingLive_.url = std::move(live.url);
+                pendingLive_.title = std::move(live.title);
+                pendingLive_.artist = std::move(live.artist);
+            }
+        }
+    });
+
     while (!stopFlag.load()) {
         if (config_.wheelMode && !game_.IsAvailable()) {
             ULONGLONG now = GetTickCount64();
@@ -197,16 +253,30 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
             bool selected = game_.IsCordsFmSelected();
             if (selected && !wheelWasSelected) {
                 wheelWasSelected = true;
-                radioEnabled_ = true;
+                radioEnabled_.store(true);
                 LogInfo("Wheel tuned to " + config_.stationName + " -> starting playback.");
                 PlayCurrentMode();
             } else if (!selected && wheelWasSelected) {
                 wheelWasSelected = false;
-                radioEnabled_ = false;
+                radioEnabled_.store(false);
                 LogInfo("Wheel switched away from " + config_.stationName + " -> stopping playback.");
                 audio_.Stop();
                 game_.SetStationDisplayName(config_.stationName);
             }
+        }
+
+        // Apply live track change detected by background poller (non-blocking).
+        PendingLiveUpdate update{};
+        {
+            std::lock_guard<std::mutex> lock(liveMutex_);
+            if (pendingLive_.valid) {
+                update = std::move(pendingLive_);
+                pendingLive_ = {};
+            }
+        }
+        if (update.valid && radioEnabled_.load() && streamModeActive_.load()) {
+            LogInfo("Live track changed on site -> switching in game.");
+            ApplyLiveTrack(update.url, update.title, update.artist);
         }
 
         if (WasKeyJustPressed(config_.toggleKey)) {
@@ -217,9 +287,12 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         }
         if (WasKeyJustPressed(config_.reloadKey)) {
             LogInfo("Reloading config and music folder...");
-            bool wasOn = radioEnabled_;
+            RadioMode prevMode = config_.mode;
+            std::string prevUrl = config_.streamUrl;
             Reload();
-            if (wasOn) PlayCurrentMode();
+            if (radioEnabled_ && (prevMode != config_.mode || prevUrl != config_.streamUrl)) {
+                PlayCurrentMode();
+            }
         }
         if (WasKeyJustPressed(config_.nextTrackKey)) {
             NextTrack();
@@ -235,12 +308,11 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         }
 
         if (trackEndedPending_.exchange(false)) {
-            if (radioEnabled_ && config_.mode == RadioMode::LocalMp3 && config_.autoNext) {
+            if (radioEnabled_.load() && config_.mode == RadioMode::LocalMp3 && config_.autoNext) {
                 NextTrack();
-            } else if (radioEnabled_ && config_.mode == RadioMode::Stream) {
-                LogWarn("Stream ended; reconnecting in 1s...");
-                Sleep(1000);
-                if (!stopFlag.load() && radioEnabled_) {
+            } else if (radioEnabled_.load() && config_.mode == RadioMode::Stream) {
+                LogWarn("Stream ended; checking next live track...");
+                if (!stopFlag.load() && radioEnabled_.load()) {
                     PlayCurrentMode();
                 }
             }
@@ -249,6 +321,9 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
         Sleep(30);
     }
 
+    if (livePoller.joinable()) {
+        livePoller.join();
+    }
     audio_.Stop();
     audio_.Shutdown();
     LogInfo("CordsFMRadio stopped cleanly.");
