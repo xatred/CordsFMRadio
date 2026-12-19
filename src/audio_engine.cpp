@@ -109,6 +109,11 @@ struct HttpByteStream {
             MarkEof();
             return;
         }
+        DWORD tlsProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+        tlsProtocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsProtocols, sizeof(tlsProtocols));
         WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 10000);
 
         HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);

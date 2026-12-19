@@ -48,6 +48,13 @@ bool HasAudioExtension(const std::string& url) {
            lower.ends_with(".m3u8");
 }
 
+std::string GetOrigin(const std::string& url) {
+    auto schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return url;
+    auto pathStart = url.find('/', schemeEnd + 3);
+    return (pathStart == std::string::npos) ? url : url.substr(0, pathStart);
+}
+
 std::string MakeAbsoluteUrl(const std::string& baseUrl, const std::string& maybeRel) {
     if (maybeRel.rfind("http://", 0) == 0 || maybeRel.rfind("https://", 0) == 0) {
         return maybeRel;
@@ -55,15 +62,13 @@ std::string MakeAbsoluteUrl(const std::string& baseUrl, const std::string& maybe
     if (maybeRel.rfind("//", 0) == 0) {
         return "https:" + maybeRel;
     }
-    auto schemeEnd = baseUrl.find("://");
-    if (schemeEnd == std::string::npos) return maybeRel;
-    auto pathStart = baseUrl.find('/', schemeEnd + 3);
-    std::string origin = (pathStart == std::string::npos) ? baseUrl : baseUrl.substr(0, pathStart);
+    std::string origin = GetOrigin(baseUrl);
     if (!maybeRel.empty() && maybeRel[0] == '/') {
         return origin + maybeRel;
     }
+    auto schemeEnd = baseUrl.find("://");
     auto lastSlash = baseUrl.rfind('/');
-    if (lastSlash != std::string::npos && lastSlash > schemeEnd + 2) {
+    if (schemeEnd != std::string::npos && lastSlash != std::string::npos && lastSlash > schemeEnd + 2) {
         return baseUrl.substr(0, lastSlash + 1) + maybeRel;
     }
     return origin + "/" + maybeRel;
@@ -71,11 +76,12 @@ std::string MakeAbsoluteUrl(const std::string& baseUrl, const std::string& maybe
 
 struct HttpResponse {
     bool ok = false;
+    DWORD statusCode = 0;
     std::string contentType;
     std::string body;
 };
 
-HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
+HttpResponse HttpGet(const std::string& url, size_t maxBytes = 512 * 1024) {
     HttpResponse res;
     std::wstring wurl = Utf8ToWide(url);
 
@@ -92,11 +98,16 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
         return res;
     }
 
-    HINTERNET hSession = WinHttpOpen(L"CordsFMRadio/1.0",
+    HINTERNET hSession = WinHttpOpen(L"CordsFMRadio/2.0",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return res;
 
-    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 8000);
+    DWORD tlsProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    tlsProtocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsProtocols, sizeof(tlsProtocols));
+    WinHttpSetTimeouts(hSession, 4000, 4000, 4000, 6000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
     if (!hConnect) {
@@ -117,11 +128,10 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(hRequest, nullptr)) {
 
-        DWORD statusCode = 0;
-        DWORD scSize = sizeof(statusCode);
+        DWORD scSize = sizeof(res.statusCode);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
-        LogInfo("HTTP " + std::to_string(statusCode) + " from " + url);
+                            WINHTTP_HEADER_NAME_BY_INDEX, &res.statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
+        LogInfo("HTTP " + std::to_string(res.statusCode) + " from " + url);
 
         wchar_t ctBuf[256]{};
         DWORD ctSize = sizeof(ctBuf);
@@ -130,7 +140,6 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
             res.contentType = ToLower(WideToUtf8(ctBuf));
         }
 
-        // If it's already a live audio stream, don't drain the body.
         if (res.contentType.find("audio/") != std::string::npos ||
             res.contentType.find("application/ogg") != std::string::npos ||
             res.contentType.find("application/vnd.apple.mpegurl") != std::string::npos) {
@@ -161,11 +170,26 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 256 * 1024) {
     return res;
 }
 
+std::string ExtractJsonString(const std::string& json, const char* key, size_t startPos = 0) {
+    std::string needle = std::string("\"") + key + "\"";
+    auto k = json.find(needle, startPos);
+    if (k == std::string::npos) return {};
+    auto colon = json.find(':', k + needle.size());
+    if (colon == std::string::npos) return {};
+    auto q1 = json.find('"', colon + 1);
+    if (q1 == std::string::npos) return {};
+    // Ensure it's not "null" before the quote
+    std::string between = json.substr(colon + 1, q1 - (colon + 1));
+    if (between.find("null") != std::string::npos || between.find(',') != std::string::npos) return {};
+    auto q2 = json.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
 std::string ExtractFromPlaylist(const std::string& baseUrl, const std::string& body) {
     std::istringstream iss(body);
     std::string line;
     while (std::getline(iss, line)) {
-        // Trim whitespace
         while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
         size_t start = 0;
         while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start]))) ++start;
@@ -205,6 +229,60 @@ std::string ExtractFromHtmlOrJson(const std::string& baseUrl, const std::string&
 
 } // namespace
 
+bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
+    outTrack = {};
+    if (baseUrl.empty() || HasAudioExtension(baseUrl)) return false;
+
+    std::string apiUrl = baseUrl;
+    if (ToLower(apiUrl).find("/api/live") == std::string::npos) {
+        apiUrl = GetOrigin(baseUrl) + "/api/live";
+    }
+
+    LogInfo("Fetching cords.fm live API: " + apiUrl);
+    HttpResponse res = HttpGet(apiUrl);
+    if (!res.ok || res.statusCode != 200 || res.contentType.find("json") == std::string::npos) {
+        return false;
+    }
+
+    const std::string& j = res.body;
+    bool paused = (j.find("\"broadcastPaused\":true") != std::string::npos ||
+                   j.find("\"broadcastPaused\": true") != std::string::npos);
+    outTrack.paused = paused;
+
+    if (paused) {
+        std::string offAudio = ExtractJsonString(j, "offlineAudioUrl");
+        if (!offAudio.empty()) {
+            outTrack.url = MakeAbsoluteUrl(apiUrl, offAudio);
+            outTrack.title = "Offline";
+            outTrack.artist = "cordsFM";
+            LogInfo("cords.fm broadcast is paused; using offlineAudioUrl -> " + outTrack.url);
+            return true;
+        }
+    }
+
+    // Prefer live.audioUrl if present, else first entry in queue.
+    size_t searchPos = j.find("\"live\"");
+    if (searchPos == std::string::npos) searchPos = j.find("\"queue\"");
+    if (searchPos == std::string::npos) searchPos = 0;
+
+    std::string audioUrl = ExtractJsonString(j, "audioUrl", searchPos);
+    if (audioUrl.empty()) {
+        audioUrl = ExtractJsonString(j, "audioUrl", 0);
+    }
+    if (audioUrl.empty()) {
+        LogWarn("cords.fm /api/live JSON contained no audioUrl.");
+        return false;
+    }
+
+    outTrack.url = MakeAbsoluteUrl(apiUrl, audioUrl);
+    outTrack.title = ExtractJsonString(j, "title", searchPos);
+    outTrack.artist = ExtractJsonString(j, "artist", searchPos);
+    LogInfo("cords.fm live track: " +
+            (outTrack.artist.empty() ? "" : outTrack.artist + " - ") +
+            (outTrack.title.empty() ? outTrack.url : outTrack.title));
+    return true;
+}
+
 std::string ResolveStreamUrl(const std::string& inputUrl) {
     if (inputUrl.empty()) return {};
     if (HasAudioExtension(inputUrl)) {
@@ -214,8 +292,8 @@ std::string ResolveStreamUrl(const std::string& inputUrl) {
     LogInfo("Resolving stream endpoint: " + inputUrl);
     HttpResponse res = HttpGet(inputUrl);
     if (!res.ok) {
-        LogWarn("Could not fetch metadata from " + inputUrl + "; trying URL directly.");
-        return inputUrl;
+        LogWarn("Could not fetch metadata from " + inputUrl + "; aborting redundant retry.");
+        return {};
     }
 
     if (res.contentType.find("audio/") != std::string::npos ||
@@ -243,7 +321,7 @@ std::string ResolveStreamUrl(const std::string& inputUrl) {
     }
 
     LogWarn("No direct <audio>/MP3 URL found on page; set StreamUrl directly in CordsFMRadio.ini.");
-    return inputUrl;
+    return {};
 }
 
 } // namespace cordsfm

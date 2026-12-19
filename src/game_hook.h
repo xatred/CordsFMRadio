@@ -18,6 +18,9 @@ public:
     // Returns true when the player has tuned the in-game radio wheel to cordsFM.
     bool IsCordsFmSelected() const;
 
+    // Updates the displayed station name on the wheel (e.g. "cordsFM" or "cordsFM - Peroxide").
+    void SetStationDisplayName(const std::string& displayName);
+
     // Compatible alias for radio_controller.cpp.
     bool IsPlayerInVehicle() const { return IsCordsFmSelected(); }
     void SetVanillaRadioMuted(bool /*muted*/) {}

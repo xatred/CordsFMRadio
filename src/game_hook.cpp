@@ -153,6 +153,7 @@ std::atomic<bool> g_buildingText{false};
 uint32_t g_cordsLabelHash = 0;
 std::string g_cordsDisplayName = "cordsFM";
 int g_textKind = 0; // 1 = UTF-8, 2 = UTF-16
+int g_textActiveBuf = 0;
 bool g_textHookInstalled = false;
 
 int DetectTextKind(uint64_t strPtr) {
@@ -522,6 +523,27 @@ bool GameStateAdapter::IsCordsFmSelected() const {
     if (!wheelInjected_ || !g_radioObj || !g_cloneBuilt) return false;
     uintptr_t cur = static_cast<uintptr_t>(ReadU64(g_radioObj + O_CUR));
     return cur == reinterpret_cast<uintptr_t>(g_clone);
+}
+
+void GameStateAdapter::SetStationDisplayName(const std::string& displayName) {
+    stationName_ = displayName.empty() ? "cordsFM" : displayName;
+    g_cordsDisplayName = stationName_;
+    if (!g_fakeTextObj.load(std::memory_order_acquire) || !g_textMem || !g_textKind) return;
+
+    int next = 1 - g_textActiveBuf;
+    uint8_t* strBuf = g_textMem + (next == 0 ? 0x400 : 0x800);
+    std::memset(strBuf, 0, 0x400);
+    if (g_textKind == 1) {
+        size_t n = stationName_.size();
+        if (n > 0x3FE) n = 0x3FE;
+        std::memcpy(strBuf, stationName_.data(), n);
+    } else {
+        MultiByteToWideChar(CP_UTF8, 0, stationName_.c_str(), -1,
+                            reinterpret_cast<wchar_t*>(strBuf), 0x1FE);
+    }
+    uint64_t ptr = reinterpret_cast<uint64_t>(strBuf);
+    std::memcpy(g_textMem + 8, &ptr, sizeof(ptr));
+    g_textActiveBuf = next;
 }
 
 } // namespace cordsfm

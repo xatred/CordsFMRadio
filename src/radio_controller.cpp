@@ -64,13 +64,37 @@ void RadioController::Reload() {
 
 void RadioController::PlayCurrentMode() {
     if (config_.mode == RadioMode::Stream) {
-        std::string resolved = ResolveStreamUrl(config_.streamUrl);
-        if (resolved.empty()) {
-            LogError("StreamUrl is empty. Edit CordsFMRadio.ini.");
+        CordsLiveTrack live{};
+        if (FetchCordsFmLive(config_.streamUrl, live)) {
+            std::string label = config_.stationName;
+            if (!live.title.empty()) {
+                label += " - " + live.title;
+            }
+            game_.SetStationDisplayName(label);
+            LogInfo("Playing cords.fm track: " + live.url);
+            audio_.PlayUrl(Utf8ToWide(live.url));
             return;
         }
-        LogInfo("Playing stream: " + resolved);
-        audio_.PlayUrl(Utf8ToWide(resolved));
+
+        std::string resolved = ResolveStreamUrl(config_.streamUrl);
+        if (!resolved.empty()) {
+            game_.SetStationDisplayName(config_.stationName);
+            LogInfo("Playing stream: " + resolved);
+            audio_.PlayUrl(Utf8ToWide(resolved));
+            return;
+        }
+
+        if (!playlist_.Empty()) {
+            LogWarn("Stream unreachable; falling back to local tracks in music folder.");
+            std::wstring track = playlist_.Current();
+            std::string name = BasenameUtf8(track);
+            game_.SetStationDisplayName(config_.stationName + " - " + name);
+            audio_.PlayUrl(track);
+            return;
+        }
+
+        LogError("Stream unreachable and music folder is empty. "
+                 "Run web-radio locally (http://127.0.0.1:3000) or drop MP3s into mods/CordsFMRadio/music/.");
     } else {
         if (playlist_.Empty()) {
             LogWarn("No MP3/audio files in " + WideToUtf8(config_.musicDir) +
@@ -78,8 +102,10 @@ void RadioController::PlayCurrentMode() {
             return;
         }
         std::wstring track = playlist_.Current();
+        std::string name = BasenameUtf8(track);
+        game_.SetStationDisplayName(config_.stationName + " - " + name);
         LogInfo("Playing local track [" + std::to_string(playlist_.CurrentIndex() + 1) +
-                "/" + std::to_string(playlist_.Size()) + "]: " + BasenameUtf8(track));
+                "/" + std::to_string(playlist_.Size()) + "]: " + name);
         audio_.PlayUrl(track);
     }
 }
@@ -179,6 +205,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 radioEnabled_ = false;
                 LogInfo("Wheel switched away from " + config_.stationName + " -> stopping playback.");
                 audio_.Stop();
+                game_.SetStationDisplayName(config_.stationName);
             }
         }
 
