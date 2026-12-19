@@ -318,9 +318,13 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
     }
 
     // Parse live: { index, offsetSec, startedAtMs, endsAtMs }
+    // Match "\"live\":{" explicitly so we don't hit "\"broadcastHealth\":\"live\""!
     int liveIndex = 0;
     double offsetSec = 0.0;
-    size_t livePos = j.find("\"live\"");
+    size_t livePos = j.find("\"live\":{");
+    if (livePos == std::string::npos) {
+        livePos = j.find("\"live\": {");
+    }
     if (livePos != std::string::npos) {
         size_t liveEnd = j.find('}', livePos);
         liveIndex = static_cast<int>(ExtractJsonNumber(j, "index", livePos, liveEnd, 0.0));
@@ -331,13 +335,13 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
         static bool s_loggedLive = false;
         if (!s_loggedLive) {
             s_loggedLive = true;
-            LogInfo("Raw /api/live snippet: " + j.substr(livePos, std::min<size_t>(180, j.size() - livePos)));
+            LogInfo("Raw /api/live object: " + j.substr(livePos, std::min<size_t>(180, j.size() - livePos)));
         }
     } else {
         static bool s_loggedNoLive = false;
         if (!s_loggedNoLive) {
             s_loggedNoLive = true;
-            LogWarn("No \"live\" key in /api/live response (bytes=" + std::to_string(j.size()) + ")");
+            LogWarn("No \"live\":{ object in /api/live response (bytes=" + std::to_string(j.size()) + ")");
         }
     }
 

@@ -297,9 +297,16 @@ bool AudioEngine::PlayUrl(const std::wstring& urlOrPath, double startOffsetSec) 
         impl_->memDecoderInit = true;
 
         if (startOffsetSec > 0.5) {
+            ma_uint64 totalFrames = 0;
+            ma_decoder_get_length_in_pcm_frames(&impl_->memDecoder, &totalFrames);
             ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * impl_->memDecoder.outputSampleRate);
-            ma_decoder_seek_to_pcm_frame(&impl_->memDecoder, targetFrame);
-            LogInfo("Synced live position to " + std::to_string(static_cast<int>(startOffsetSec)) + "s.");
+            if (totalFrames > 0 && targetFrame >= totalFrames) {
+                LogWarn("Requested seek (" + std::to_string(static_cast<int>(startOffsetSec)) +
+                        "s) is past end of track; starting from 0s.");
+            } else {
+                ma_decoder_seek_to_pcm_frame(&impl_->memDecoder, targetFrame);
+                LogInfo("Synced live position to " + std::to_string(static_cast<int>(startOffsetSec)) + "s.");
+            }
         }
 
         ma_device_config devCfg = ma_device_config_init(ma_device_type_playback);

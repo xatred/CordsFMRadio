@@ -369,6 +369,13 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 NextTrack();
             } else if (radioEnabled_.load() && config_.mode == RadioMode::Stream) {
                 LogWarn("Stream ended; checking next live track...");
+                {
+                    std::lock_guard<std::mutex> lock(liveMutex_);
+                    lastTrackStartMs_ = 0;
+                    lastTrackStartOffsetSec_ = 0.0;
+                    lastTrackUrl_.clear();
+                }
+                Sleep(300);
                 if (!stopFlag.load() && radioEnabled_.load()) {
                     PlayCurrentMode();
                 }
