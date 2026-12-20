@@ -229,8 +229,8 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
     // Background /api/live poller: zero impact on game thread or hotkeys.
     std::thread livePoller([this, &stopFlag]() {
         while (!stopFlag.load()) {
-            // Sleep ~5s in small slices so exit is instantaneous.
-            for (int i = 0; i < 25 && !stopFlag.load(); ++i) {
+            // Sleep ~12s in small slices so exit is instantaneous & zero lag.
+            for (int i = 0; i < 60 && !stopFlag.load(); ++i) {
                 Sleep(200);
             }
             if (stopFlag.load()) break;
@@ -382,7 +382,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
             }
         }
 
-        Sleep(30);
+        Sleep(80);
     }
 
     if (livePoller.joinable()) {

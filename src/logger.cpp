@@ -27,7 +27,9 @@ void WriteLine(const char* level, const std::string& msg) {
 
     if (g_logFile) {
         std::fputs(line.c_str(), g_logFile);
-        std::fflush(g_logFile);
+        if (level[0] != 'I') { // flush immediately only for WARN/ERROR
+            std::fflush(g_logFile);
+        }
     }
 }
 } // namespace

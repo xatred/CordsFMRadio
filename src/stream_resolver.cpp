@@ -132,7 +132,9 @@ HttpResponse HttpGet(const std::string& url, size_t maxBytes = 512 * 1024) {
         DWORD scSize = sizeof(res.statusCode);
         WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &res.statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
-        LogInfo("HTTP " + std::to_string(res.statusCode) + " from " + url);
+        if (res.statusCode != 200) {
+            LogWarn("HTTP " + std::to_string(res.statusCode) + " from " + url);
+        }
 
         wchar_t ctBuf[256]{};
         DWORD ctSize = sizeof(ctBuf);
@@ -295,7 +297,6 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
         apiUrl = GetOrigin(baseUrl) + "/api/live";
     }
 
-    LogInfo("Fetching cords.fm live API: " + apiUrl);
     HttpResponse res = HttpGet(apiUrl);
     if (!res.ok || res.statusCode != 200 || res.contentType.find("json") == std::string::npos) {
         return false;
@@ -374,10 +375,6 @@ bool FetchCordsFmLive(const std::string& baseUrl, CordsLiveTrack& outTrack) {
     outTrack.artist = ExtractJsonString(j, "artist", itemStart, itemEnd);
     outTrack.index = liveIndex;
     outTrack.offsetSec = offsetSec;
-    LogInfo("cords.fm live [" + std::to_string(liveIndex) + " @" +
-            std::to_string(static_cast<int>(offsetSec)) + "s]: " +
-            (outTrack.artist.empty() ? "" : outTrack.artist + " - ") +
-            (outTrack.title.empty() ? outTrack.url : outTrack.title));
     return true;
 }
 

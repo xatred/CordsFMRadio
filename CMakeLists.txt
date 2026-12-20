@@ -46,6 +46,9 @@ endif()
 if(WIN32)
     target_compile_definitions(CordsFMRadio PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(CordsFMRadio PRIVATE
+        mfplat
+        mfreadwrite
+        mfuuid
         ole32
         winhttp
         user32

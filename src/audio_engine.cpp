@@ -6,10 +6,15 @@
 
 #include <windows.h>
 #include <winhttp.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -20,6 +25,8 @@ namespace cordsfm {
 namespace {
 
 constexpr size_t kMaxTrackBytes = 32 * 1024 * 1024; // 32 MiB cap
+constexpr unsigned kMfTargetRate = 44100;
+constexpr unsigned kMfTargetChannels = 2;
 
 bool IsHttpUrl(const std::wstring& s) {
     return s.rfind(L"http://", 0) == 0 || s.rfind(L"https://", 0) == 0;
@@ -32,6 +39,149 @@ std::string WideToUtf8(const std::wstring& s) {
     std::string out(static_cast<size_t>(len - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.c_str(), -1, out.data(), len, nullptr, nullptr);
     return out;
+}
+
+std::wstring GuessExtensionFromBytesOrUrl(const std::vector<uint8_t>& bytes, const std::wstring& url) {
+    if (bytes.size() >= 12 &&
+        bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') {
+        return L".m4a";
+    }
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "OggS", 4) == 0) {
+        return L".ogg";
+    }
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "fLaC", 4) == 0) {
+        return L".flac";
+    }
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "RIFF", 4) == 0) {
+        return L".wav";
+    }
+    if (bytes.size() >= 4 &&
+        bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3) {
+        return L".webm";
+    }
+    auto dot = url.rfind(L'.');
+    if (dot != std::wstring::npos && url.size() - dot <= 6) {
+        return url.substr(dot);
+    }
+    return L".mp3";
+}
+
+// Universal fallback decoder via Windows Media Foundation (IMFSourceReader).
+// Handles .m4a, .mp4 (incl. DASH), .aac, .ogg, .opus, .webm, .wma, and weird MP3s.
+bool DecodeWithMediaFoundation(const std::vector<uint8_t>& bytes,
+                               const std::wstring& urlHint,
+                               std::vector<float>& outPcmF32,
+                               unsigned& outRate,
+                               unsigned& outChannels) {
+    outPcmF32.clear();
+    outRate = kMfTargetRate;
+    outChannels = kMfTargetChannels;
+
+    wchar_t tempDir[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempDir) == 0) return false;
+    std::wstring ext = GuessExtensionFromBytesOrUrl(bytes, urlHint);
+    std::wstring tempFile = std::wstring(tempDir) + L"cordsfm_active" + ext;
+
+    FILE* fp = _wfopen(tempFile.c_str(), L"wb");
+    if (!fp) return false;
+    size_t written = std::fwrite(bytes.data(), 1, bytes.size(), fp);
+    std::fclose(fp);
+    if (written != bytes.size()) {
+        DeleteFileW(tempFile.c_str());
+        return false;
+    }
+
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool comOwned = SUCCEEDED(comHr);
+
+    HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (FAILED(mfHr)) {
+        if (comOwned) CoUninitialize();
+        DeleteFileW(tempFile.c_str());
+        return false;
+    }
+
+    IMFSourceReader* reader = nullptr;
+    HRESULT hr = MFCreateSourceReaderFromURL(tempFile.c_str(), nullptr, &reader);
+    if (FAILED(hr) || !reader) {
+        LogWarn("MFCreateSourceReaderFromURL failed (HRESULT=" +
+                std::to_string(static_cast<long>(hr)) + ")");
+        MFShutdown();
+        if (comOwned) CoUninitialize();
+        DeleteFileW(tempFile.c_str());
+        return false;
+    }
+
+    IMFMediaType* partialType = nullptr;
+    hr = MFCreateMediaType(&partialType);
+    if (SUCCEEDED(hr) && partialType) {
+        partialType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        partialType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+        partialType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kMfTargetChannels);
+        partialType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kMfTargetRate);
+        hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                         nullptr, partialType);
+        partialType->Release();
+    }
+
+    if (FAILED(hr)) {
+        // Retry asking only for float PCM and adapt to whatever rate/channels MF gives us.
+        IMFMediaType* fallbackType = nullptr;
+        if (SUCCEEDED(MFCreateMediaType(&fallbackType)) && fallbackType) {
+            fallbackType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            fallbackType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+            hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                             nullptr, fallbackType);
+            fallbackType->Release();
+        }
+    }
+
+    if (SUCCEEDED(hr)) {
+        IMFMediaType* actualType = nullptr;
+        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                                  &actualType)) && actualType) {
+            UINT32 ch = 0, sr = 0;
+            if (SUCCEEDED(actualType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch)) && ch > 0) outChannels = ch;
+            if (SUCCEEDED(actualType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr)) && sr > 0) outRate = sr;
+            actualType->Release();
+        }
+
+        // Cap decoded float PCM at ~10 min stereo 44.1kHz (~210 MB) to stay memory-safe.
+        constexpr size_t kMaxSamples = 44100u * 2u * 600u;
+        while (outPcmF32.size() < kMaxSamples) {
+            DWORD flags = 0;
+            IMFSample* sample = nullptr;
+            hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                    0, nullptr, &flags, nullptr, &sample);
+            if (FAILED(hr)) break;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (sample) sample->Release();
+                break;
+            }
+            if (!sample) continue;
+
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE* data = nullptr;
+                DWORD curLen = 0;
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &curLen)) && data && curLen >= sizeof(float)) {
+                    size_t floatCount = curLen / sizeof(float);
+                    const float* f = reinterpret_cast<const float*>(data);
+                    outPcmF32.insert(outPcmF32.end(), f, f + floatCount);
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            sample->Release();
+        }
+    }
+
+    reader->Release();
+    MFShutdown();
+    if (comOwned) CoUninitialize();
+    DeleteFileW(tempFile.c_str());
+
+    return !outPcmF32.empty();
 }
 
 bool DownloadHttpBytes(const std::wstring& url, std::vector<uint8_t>& outBytes) {
@@ -118,8 +268,19 @@ struct AudioEngine::Impl {
     // Memory-backed HTTP track playback with exact seeking (live radio sync).
     std::wstring cachedUrl;
     std::vector<uint8_t> cachedBytes;
+
+    // Mode A: miniaudio decoder (MP3 / WAV / FLAC)
     ma_decoder memDecoder{};
     bool memDecoderInit = false;
+
+    // Mode B: Media Foundation decoded PCM (M4A / MP4 / DASH / AAC / OGG / Opus / WebM / WMA)
+    bool usingRawPcm = false;
+    std::vector<float> pcmF32;
+    size_t pcmFrameCursor = 0;
+    size_t pcmTotalFrames = 0;
+    unsigned pcmChannels = 2;
+    unsigned pcmSampleRate = kMfTargetRate;
+
     ma_device memDevice{};
     bool memDeviceInit = false;
 
@@ -138,7 +299,6 @@ struct AudioEngine::Impl {
             ma_engine_set_volume(&engine, fileVol);
         }
         if (memDeviceInit) {
-            // MemDataCallback applies the smooth muffle gain ramp itself.
             ma_device_set_master_volume(&memDevice, baseVol);
         }
     }
@@ -156,15 +316,38 @@ struct AudioEngine::Impl {
             ma_decoder_uninit(&memDecoder);
             memDecoderInit = false;
         }
+        usingRawPcm = false;
+        pcmFrameCursor = 0;
+        pcmTotalFrames = 0;
         endNotified.store(false);
     }
 
     static void MemDataCallback(ma_device* pDevice, void* pOutput, const void*, ma_uint32 frameCount) {
         auto* self = static_cast<Impl*>(pDevice->pUserData);
-        if (!self || !self->memDecoderInit) return;
+        if (!self) return;
 
         ma_uint64 framesRead = 0;
-        ma_result r = ma_decoder_read_pcm_frames(&self->memDecoder, pOutput, frameCount, &framesRead);
+        bool atEnd = false;
+
+        if (self->usingRawPcm) {
+            size_t avail = (self->pcmFrameCursor < self->pcmTotalFrames)
+                ? (self->pcmTotalFrames - self->pcmFrameCursor) : 0;
+            size_t toCopy = std::min<size_t>(frameCount, avail);
+            if (toCopy > 0) {
+                std::memcpy(pOutput,
+                            self->pcmF32.data() + self->pcmFrameCursor * self->pcmChannels,
+                            toCopy * self->pcmChannels * sizeof(float));
+                self->pcmFrameCursor += toCopy;
+            }
+            framesRead = toCopy;
+            atEnd = (self->pcmFrameCursor >= self->pcmTotalFrames);
+        } else if (self->memDecoderInit) {
+            ma_result r = ma_decoder_read_pcm_frames(&self->memDecoder, pOutput, frameCount, &framesRead);
+            atEnd = (r == MA_AT_END || framesRead == 0);
+        } else {
+            return;
+        }
+
         if (framesRead < frameCount) {
             size_t frameSize = ma_get_bytes_per_frame(pDevice->playback.format, pDevice->playback.channels);
             auto* out = static_cast<uint8_t*>(pOutput);
@@ -179,7 +362,7 @@ struct AudioEngine::Impl {
             const float sr = static_cast<float>(pDevice->sampleRate > 0 ? pDevice->sampleRate : 44100);
             constexpr float kCutoffHz = 600.0f;
             const float alpha = 1.0f - std::exp(-2.0f * 3.14159265f * kCutoffHz / sr);
-            const float rampStep = 1.0f / (sr * 0.12f); // ~120ms smooth transition
+            const float rampStep = 1.0f / (sr * 0.12f);
 
             float* samples = static_cast<float*>(pOutput);
             for (ma_uint64 i = 0; i < framesRead; ++i) {
@@ -210,7 +393,7 @@ struct AudioEngine::Impl {
             }
         }
 
-        if ((r == MA_AT_END || framesRead == 0) && !self->endNotified.exchange(true)) {
+        if (atEnd && !self->endNotified.exchange(true)) {
             if (self->owner) {
                 self->owner->NotifyEnded();
             }
@@ -245,7 +428,7 @@ bool AudioEngine::Initialize() {
 
     impl_->engineInit = true;
     impl_->ApplyVolume();
-    LogInfo("Audio engine initialized (miniaudio — Windows & Wine/Proton compatible).");
+    LogInfo("Audio engine initialized (miniaudio + Media Foundation — all formats).");
     return true;
 }
 
@@ -254,6 +437,7 @@ void AudioEngine::Shutdown() {
     impl_->CleanupPlayback();
     impl_->cachedUrl.clear();
     impl_->cachedBytes.clear();
+    impl_->pcmF32.clear();
     if (impl_->engineInit) {
         ma_engine_uninit(&impl_->engine);
         impl_->engineInit = false;
@@ -274,45 +458,75 @@ bool AudioEngine::PlayUrl(const std::wstring& urlOrPath, double startOffsetSec) 
 
     if (IsHttpUrl(urlOrPath)) {
         // Reuse cached track bytes when re-entering car on the same live track.
-        if (impl_->cachedUrl != urlOrPath || impl_->cachedBytes.empty()) {
+        bool isNewUrl = (impl_->cachedUrl != urlOrPath || impl_->cachedBytes.empty());
+        if (isNewUrl) {
             std::vector<uint8_t> bytes;
             if (!DownloadHttpBytes(urlOrPath, bytes)) {
                 return false;
             }
             impl_->cachedUrl = urlOrPath;
             impl_->cachedBytes = std::move(bytes);
+            impl_->pcmF32.clear();
         }
 
+        unsigned devRate = kMfTargetRate;
+        unsigned devChannels = kMfTargetChannels;
+
+        // Fast path: miniaudio native decoder (MP3 / WAV / FLAC)
         ma_decoder_config decCfg = ma_decoder_config_init(ma_format_f32, 2, 44100);
-        ma_result dr = ma_decoder_init_memory(
-            impl_->cachedBytes.data(),
-            impl_->cachedBytes.size(),
-            &decCfg,
-            &impl_->memDecoder);
-        if (dr != MA_SUCCESS) {
-            LogError("Failed to decode HTTP audio (code=" + std::to_string(static_cast<int>(dr)) +
-                     ", bytes=" + std::to_string(impl_->cachedBytes.size()) + ").");
-            return false;
-        }
-        impl_->memDecoderInit = true;
+        if (impl_->pcmF32.empty() &&
+            ma_decoder_init_memory(impl_->cachedBytes.data(), impl_->cachedBytes.size(),
+                                   &decCfg, &impl_->memDecoder) == MA_SUCCESS) {
+            impl_->memDecoderInit = true;
+            devRate = impl_->memDecoder.outputSampleRate;
+            devChannels = impl_->memDecoder.outputChannels;
 
-        if (startOffsetSec > 0.5) {
-            ma_uint64 totalFrames = 0;
-            ma_decoder_get_length_in_pcm_frames(&impl_->memDecoder, &totalFrames);
-            ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * impl_->memDecoder.outputSampleRate);
-            if (totalFrames > 0 && targetFrame >= totalFrames) {
-                LogWarn("Requested seek (" + std::to_string(static_cast<int>(startOffsetSec)) +
-                        "s) is past end of track; starting from 0s.");
-            } else {
-                ma_decoder_seek_to_pcm_frame(&impl_->memDecoder, targetFrame);
-                LogInfo("Synced live position to " + std::to_string(static_cast<int>(startOffsetSec)) + "s.");
+            if (startOffsetSec > 0.5) {
+                ma_uint64 totalFrames = 0;
+                ma_decoder_get_length_in_pcm_frames(&impl_->memDecoder, &totalFrames);
+                ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * devRate);
+                if (totalFrames > 0 && targetFrame >= totalFrames) {
+                    LogWarn("Requested seek past end of track; starting from 0s.");
+                } else {
+                    ma_decoder_seek_to_pcm_frame(&impl_->memDecoder, targetFrame);
+                    LogInfo("Synced live position to " + std::to_string(static_cast<int>(startOffsetSec)) + "s.");
+                }
+            }
+        } else {
+            // Universal fallback: Windows Media Foundation (M4A/MP4/DASH/AAC/OGG/Opus/WebM/WMA)
+            if (impl_->pcmF32.empty()) {
+                LogInfo("Decoding via Media Foundation fallback...");
+                if (!DecodeWithMediaFoundation(impl_->cachedBytes, urlOrPath,
+                                               impl_->pcmF32, devRate, devChannels)) {
+                    LogError("Both miniaudio and Media Foundation failed to decode track: " +
+                             WideToUtf8(urlOrPath));
+                    return false;
+                }
+                impl_->pcmChannels = devChannels;
+                impl_->pcmSampleRate = devRate;
+                LogInfo("Media Foundation decoded OK (" +
+                        std::to_string(impl_->pcmF32.size() / devChannels) + " frames @ " +
+                        std::to_string(devRate) + "Hz, ch=" + std::to_string(devChannels) + ").");
+            }
+            impl_->usingRawPcm = true;
+            impl_->pcmTotalFrames = impl_->pcmF32.size() / impl_->pcmChannels;
+            impl_->pcmFrameCursor = 0;
+            devRate = impl_->pcmSampleRate;
+            devChannels = impl_->pcmChannels;
+
+            if (startOffsetSec > 0.5) {
+                size_t targetFrame = static_cast<size_t>(startOffsetSec * devRate);
+                if (targetFrame < impl_->pcmTotalFrames) {
+                    impl_->pcmFrameCursor = targetFrame;
+                    LogInfo("Synced live position to " + std::to_string(static_cast<int>(startOffsetSec)) + "s.");
+                }
             }
         }
 
         ma_device_config devCfg = ma_device_config_init(ma_device_type_playback);
-        devCfg.playback.format   = impl_->memDecoder.outputFormat;
-        devCfg.playback.channels = impl_->memDecoder.outputChannels;
-        devCfg.sampleRate        = impl_->memDecoder.outputSampleRate;
+        devCfg.playback.format   = ma_format_f32;
+        devCfg.playback.channels = devChannels;
+        devCfg.sampleRate        = devRate;
         devCfg.dataCallback      = Impl::MemDataCallback;
         devCfg.pUserData         = impl_.get();
 
@@ -351,8 +565,8 @@ bool AudioEngine::PlayUrl(const std::wstring& urlOrPath, double startOffsetSec) 
 
     impl_->fileSoundInit = true;
     if (startOffsetSec > 0.5) {
-        ma_uint32 sr = ma_engine_get_sample_rate(&impl_->engine);
-        ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * (sr > 0 ? sr : 48000));
+        ma_uint32 rate = ma_engine_get_sample_rate(&impl_->engine);
+        ma_uint64 targetFrame = static_cast<ma_uint64>(startOffsetSec * (rate > 0 ? rate : 48000));
         ma_sound_seek_to_pcm_frame(&impl_->fileSound, targetFrame);
     }
     ma_sound_set_end_callback(&impl_->fileSound, Impl::FileEndCallback, impl_.get());
