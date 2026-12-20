@@ -147,7 +147,9 @@ bool DecodeWithMediaFoundation(const std::vector<uint8_t>& bytes,
         }
 
         // Cap decoded float PCM at ~10 min stereo 44.1kHz (~210 MB) to stay memory-safe.
+        // Pre-reserve ~4 min once to avoid repeated huge vector reallocations during gameplay.
         constexpr size_t kMaxSamples = 44100u * 2u * 600u;
+        outPcmF32.reserve(std::min<size_t>(kMaxSamples, static_cast<size_t>(outRate) * outChannels * 240u));
         while (outPcmF32.size() < kMaxSamples) {
             DWORD flags = 0;
             IMFSample* sample = nullptr;
@@ -231,7 +233,8 @@ bool DownloadHttpBytes(const std::wstring& url, std::vector<uint8_t>& outBytes) 
                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
 
         if (statusCode == 200) {
-            uint8_t chunk[16384];
+            outBytes.reserve(8 * 1024 * 1024); // single allocation for typical 3-8 MB MP3/M4A
+            uint8_t chunk[65536];
             DWORD avail = 0;
             while (outBytes.size() < kMaxTrackBytes &&
                    WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
@@ -291,6 +294,9 @@ struct AudioEngine::Impl {
     float lpfStateL = 0.0f;
     float lpfStateR = 0.0f;
     float muffleMix = 0.0f; // 0.0 = crisp in-car, 1.0 = muffled outside car
+    unsigned cachedFilterRate = 0;
+    float cachedAlpha = 0.0f;
+    float cachedRampStep = 0.0f;
 
     void ApplyVolume() {
         float baseVol = owner->muted_.load() ? 0.0f : static_cast<float>(owner->volume_.load()) / 100.0f;
@@ -355,37 +361,45 @@ struct AudioEngine::Impl {
         }
 
         // Apply smooth closed-car-door low-pass filter (~600 Hz) and volume attenuation.
+        // Fast path: skip the entire per-sample loop when inside the car at full volume.
         if (self->owner && framesRead > 0 &&
             pDevice->playback.format == ma_format_f32 &&
             pDevice->playback.channels == 2) {
             const float targetMix = self->owner->muffled_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
-            const float sr = static_cast<float>(pDevice->sampleRate > 0 ? pDevice->sampleRate : 44100);
-            constexpr float kCutoffHz = 600.0f;
-            const float alpha = 1.0f - std::exp(-2.0f * 3.14159265f * kCutoffHz / sr);
-            const float rampStep = 1.0f / (sr * 0.12f);
-
-            float* samples = static_cast<float*>(pOutput);
-            for (ma_uint64 i = 0; i < framesRead; ++i) {
-                if (self->muffleMix < targetMix) {
-                    self->muffleMix = std::min(targetMix, self->muffleMix + rampStep);
-                } else if (self->muffleMix > targetMix) {
-                    self->muffleMix = std::max(targetMix, self->muffleMix - rampStep);
+            const float fade = self->owner->fadeMult_.load(std::memory_order_relaxed);
+            if (targetMix == 0.0f && self->muffleMix == 0.0f && fade >= 0.999f) {
+                // Zero DSP overhead in normal in-car playback!
+            } else {
+                const unsigned srU = pDevice->sampleRate > 0 ? pDevice->sampleRate : 44100u;
+                if (self->cachedFilterRate != srU) {
+                    const float sr = static_cast<float>(srU);
+                    constexpr float kCutoffHz = 600.0f;
+                    self->cachedAlpha = 1.0f - std::exp(-2.0f * 3.14159265f * kCutoffHz / sr);
+                    self->cachedRampStep = 1.0f / (sr * 0.12f);
+                    self->cachedFilterRate = srU;
                 }
+                const float alpha = self->cachedAlpha;
+                const float rampStep = self->cachedRampStep;
 
-                float inL = samples[i * 2];
-                float inR = samples[i * 2 + 1];
-                self->lpfStateL += alpha * (inL - self->lpfStateL);
-                self->lpfStateR += alpha * (inR - self->lpfStateR);
+                float* samples = static_cast<float*>(pOutput);
+                for (ma_uint64 i = 0; i < framesRead; ++i) {
+                    if (self->muffleMix < targetMix) {
+                        self->muffleMix = std::min(targetMix, self->muffleMix + rampStep);
+                    } else if (self->muffleMix > targetMix) {
+                        self->muffleMix = std::max(targetMix, self->muffleMix - rampStep);
+                    }
 
-                if (self->muffleMix > 0.0001f) {
-                    const float m = self->muffleMix;
-                    const float fade = self->owner->fadeMult_.load(std::memory_order_relaxed);
-                    const float gain = (1.0f - 0.55f * m) * fade;
-                    samples[i * 2]     = (inL * (1.0f - m) + self->lpfStateL * m) * gain;
-                    samples[i * 2 + 1] = (inR * (1.0f - m) + self->lpfStateR * m) * gain;
-                } else {
-                    const float fade = self->owner->fadeMult_.load(std::memory_order_relaxed);
-                    if (fade < 0.999f) {
+                    float inL = samples[i * 2];
+                    float inR = samples[i * 2 + 1];
+                    self->lpfStateL += alpha * (inL - self->lpfStateL);
+                    self->lpfStateR += alpha * (inR - self->lpfStateR);
+
+                    if (self->muffleMix > 0.0001f) {
+                        const float m = self->muffleMix;
+                        const float gain = (1.0f - 0.55f * m) * fade;
+                        samples[i * 2]     = (inL * (1.0f - m) + self->lpfStateL * m) * gain;
+                        samples[i * 2 + 1] = (inR * (1.0f - m) + self->lpfStateR * m) * gain;
+                    } else {
                         samples[i * 2]     *= fade;
                         samples[i * 2 + 1] *= fade;
                     }

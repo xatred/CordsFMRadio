@@ -151,6 +151,7 @@ DictLookupFn g_origDictLookup = nullptr;
 uint8_t* g_textMem = nullptr;
 std::atomic<void*> g_templateTextObj{nullptr};
 std::atomic<void*> g_fakeTextObj{nullptr};
+bool g_fakeReady = false;
 std::atomic<bool> g_buildingText{false};
 uint32_t g_cordsLabelHash = 0;
 std::string g_cordsDisplayName = "cordsFM";
@@ -207,6 +208,7 @@ void BuildFakeTextObject(void* candidate = nullptr) {
     uint64_t fake[2] = {obj[0], reinterpret_cast<uint64_t>(strBuf)};
     std::memcpy(g_textMem, fake, sizeof(fake));
     g_fakeTextObj.store(g_textMem, std::memory_order_release);
+    g_fakeReady = true;
     LogInfo("Wheel text hook ready: label=" + std::to_string(g_cordsLabelHash) +
             " name=\"" + g_cordsDisplayName + "\" kind=" + std::to_string(g_textKind));
     g_buildingText.store(false);
@@ -221,8 +223,12 @@ void* __fastcall DictLookupDetour(uint32_t dict, uint32_t hash) {
         if (f) return f;
     }
 
+    if (g_fakeReady) {
+        return g_origDictLookup(dict, hash);
+    }
+
     void* r = g_origDictLookup ? g_origDictLookup(dict, hash) : nullptr;
-    if (r && !g_fakeTextObj.load(std::memory_order_relaxed)) {
+    if (r && !g_fakeReady) {
         if (hash == kTemplateLabel || !g_templateTextObj.load(std::memory_order_relaxed)) {
             uint64_t tmp[2]{};
             int kind = 0;

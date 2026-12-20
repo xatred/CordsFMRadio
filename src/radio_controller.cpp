@@ -1,4 +1,5 @@
 #include "radio_controller.h"
+#include "distance_tracker.h"
 #include "logger.h"
 #include "stream_resolver.h"
 
@@ -226,8 +227,12 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
     ULONGLONG exitedCarAtMs = 0;
     ULONGLONG offPendingSinceMs = 0;
 
+    // Lower priority so VODKA / GTA 6 render and game threads always win the CPU.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
     // Background /api/live poller: zero impact on game thread or hotkeys.
     std::thread livePoller([this, &stopFlag]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         while (!stopFlag.load()) {
             // Sleep ~12s in small slices so exit is instantaneous & zero lag.
             for (int i = 0; i < 60 && !stopFlag.load(); ++i) {
@@ -294,15 +299,29 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                     wasOutsideCar = true;
                     exitedCarAtMs = now;
                     audio_.SetMuffled(true);
-                    LogInfo("Exited car -> muffled closed-door audio (fades over 15s).");
+                    LogInfo(DistanceTracker::HasDistance()
+                        ? "Exited car -> muffled closed-door audio (real 3D distance)."
+                        : "Exited car -> muffled closed-door audio (fades over 15s fallback).");
                 }
-                // Fade out smoothly over 3s..15s outside car (like walking away).
-                double secsOut = static_cast<double>(now - exitedCarAtMs) / 1000.0;
-                float fade = 1.0f;
-                if (secsOut > 3.0) {
-                    fade = static_cast<float>(std::max(0.0, 1.0 - (secsOut - 3.0) / 12.0));
+                if (DistanceTracker::HasDistance()) {
+                    // Real 3D distance fade: 0..3m = full muffled, 3..25m = smooth fade to 0%,
+                    // walking back near the car brings sound right back!
+                    const float dist = DistanceTracker::DistanceMeters();
+                    float fade = 1.0f;
+                    if (dist > 3.0f) {
+                        const float t = std::clamp((dist - 3.0f) / 22.0f, 0.0f, 1.0f);
+                        fade = (1.0f - t) * (1.0f - t);
+                    }
+                    audio_.SetFadeMultiplier(fade);
+                } else {
+                    // Fallback when loaded standalone without VISE.
+                    double secsOut = static_cast<double>(now - exitedCarAtMs) / 1000.0;
+                    float fade = 1.0f;
+                    if (secsOut > 3.0) {
+                        fade = static_cast<float>(std::max(0.0, 1.0 - (secsOut - 3.0) / 12.0));
+                    }
+                    audio_.SetFadeMultiplier(fade);
                 }
-                audio_.SetFadeMultiplier(fade);
             } else if (wheelWasSelected) {
                 // 400ms debounce so GTA 6's 1-frame (cur=cordsFM, radioOn=0) glitch
                 // when re-entering a car never restarts the track!
@@ -336,13 +355,13 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
             ApplyLiveTrack(update.url, update.title, update.artist, update.offsetSec);
         }
 
-        if (WasKeyJustPressed(config_.toggleKey)) {
+        if (config_.toggleKey > 0 && WasKeyJustPressed(config_.toggleKey)) {
             TogglePower();
         }
-        if (WasKeyJustPressed(config_.switchModeKey)) {
+        if (config_.switchModeKey > 0 && WasKeyJustPressed(config_.switchModeKey)) {
             SwitchMode();
         }
-        if (WasKeyJustPressed(config_.reloadKey)) {
+        if (config_.reloadKey > 0 && WasKeyJustPressed(config_.reloadKey)) {
             LogInfo("Reloading config and music folder...");
             RadioMode prevMode = config_.mode;
             std::string prevUrl = config_.streamUrl;
@@ -351,16 +370,16 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
                 PlayCurrentMode();
             }
         }
-        if (WasKeyJustPressed(config_.nextTrackKey)) {
+        if (config_.nextTrackKey > 0 && WasKeyJustPressed(config_.nextTrackKey)) {
             NextTrack();
         }
-        if (WasKeyJustPressed(config_.prevTrackKey)) {
+        if (config_.prevTrackKey > 0 && WasKeyJustPressed(config_.prevTrackKey)) {
             PrevTrack();
         }
-        if (WasKeyJustPressed(config_.volumeUpKey)) {
+        if (config_.volumeUpKey > 0 && WasKeyJustPressed(config_.volumeUpKey)) {
             AdjustVolume(+5);
         }
-        if (WasKeyJustPressed(config_.volumeDownKey)) {
+        if (config_.volumeDownKey > 0 && WasKeyJustPressed(config_.volumeDownKey)) {
             AdjustVolume(-5);
         }
 
@@ -382,7 +401,7 @@ void RadioController::Run(std::atomic<bool>& stopFlag) {
             }
         }
 
-        Sleep(80);
+        Sleep(120);
     }
 
     if (livePoller.joinable()) {

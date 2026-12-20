@@ -27,10 +27,12 @@ add_library(CordsFMRadio SHARED
     src/audio_engine.cpp
     src/radio_controller.cpp
     src/game_hook.cpp
+    src/distance_tracker.cpp
 )
 
 target_include_directories(CordsFMRadio PRIVATE
     src
+    "${CMAKE_SOURCE_DIR}/third_party/vise_sdk"
     "${miniaudio_SOURCE_DIR}"
 )
 
